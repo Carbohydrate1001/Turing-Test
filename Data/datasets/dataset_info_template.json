@@ -1,0 +1,8 @@
+{
+    "file_name": "dataset.json",
+    "formatting": "sharegpt",
+    "columns": {
+    "messages": "conversations",
+    "audios": "audios"
+  }
+}
