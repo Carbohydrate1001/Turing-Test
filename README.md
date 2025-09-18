@@ -2,7 +2,30 @@
 
 ## 1. 数据集预处理
 
-执行以下命令，将完整数据集拆分为 **train : val : test = 7 : 2 : 1**：
+输入：dataset.json \
+格式：
+```json
+    {
+        "conversations": [
+            {
+                "from": "system",
+                "value": "System_prompt"
+            },
+            {
+                "from": "human",
+                "value": "User_prompt"
+            },
+            {
+                "from": "gpt",
+                "value": "Concept scores, Classification label"
+            }
+        ],
+        "audios": [
+            "Path of corresponding audio file"
+        ]
+    }
+```
+执行以下命令，将完整数据集拆分为 **train : val = 8 : 2**：
 
 ``` bash
 python dataset_preprocess --input TuringTest/models/CB-LLMs/qwenCBLLM/json/dataset_complete.json --output_dir TuringTest/models/CB-LLMs/qwenCBLLM/json
