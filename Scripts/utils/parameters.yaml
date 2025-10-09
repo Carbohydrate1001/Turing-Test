@@ -1,0 +1,20 @@
+dataset: "Conversation"
+base_path: "/YourLocalPath/STuring"
+
+extract_batch: 3
+random_sample: false
+prompt: "understanding"   # choices: [understanding, transcribe, classify]
+hidden_type: "fuzed_hidden"  # choices: [last_hidden, first_hidden, fuzed_hidden]
+device: "1"
+
+seed: 1
+scale: 3.5
+dropout: 0.1
+odl_batch_size: 64
+odl_epochs: 1000
+odl_lr: 0.0001
+
+fl_batch_size: 128
+fl_epochs: 200
+fl_lr: 0.001
+fl_input_type: "logits"   # choices: [logits, scores]

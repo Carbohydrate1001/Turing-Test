@@ -1,53 +1,69 @@
-import argparse
 import os
-import numpy as np
-import torch
-import swanlab
-from torch.utils.data import Dataset, DataLoader
 import sys
+import json
+import yaml
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-
+import torch
+from torch.utils.data import Dataset, DataLoader
+import numpy as np
+from tqdm import tqdm
 import utils.config as CFG
-from utils.modules import ODL
+from utils.utils import ordinal_regression_loss, standarize
+from utils.modules import FusedODL, ODL
 
-parser = argparse.ArgumentParser()
-# 通用参数
-parser.add_argument("--dataset", type=str, default="Conversation")
-parser.add_argument("--base_path", type=str, default="/mnt/data6t/ruiyu/jiabao/TuringTest/models/CB-LLMs/qwenCBLLM/Data")
-parser.add_argument("--save_dir", type=str,
-                    default="/mnt/data6t/ruiyu/jiabao/TuringTest/models/CB-LLMs/qwenCBLLM/CKPT/ODL_checkpoints")
+# Load parameters
+parameter_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../utils/parameters.yaml")
+with open(parameter_path, "r") as f:
+    parameters = yaml.safe_load(f)
 
-parser.add_argument("--random_sample", action="store_true", help="是否使用随机采样")
-parser.add_argument("--prompt", type=str, default="understanding", 
-                    choices=["understanding", "transcribe", "classify"], 
-                    help="understanding | transcribe | classify")
-parser.add_argument("--hidden_type", type=str, default="mean_pooling",
-                    choices=["last_hidden", "mean_pooling", "first_hidden"],
-                    help="last_hidden, mean_pooling")
-parser.add_argument("--normalize", type=str, default="standard",
-                    choices=["none", "standard", "l2"], 
-                    help="none | standard | l2")
-parser.add_argument("--dropout", type=float, default=0.1)
-parser.add_argument("--device", type=str, default="0")
+device_id = parameters["device"]
+DEVICE = torch.device(f"cuda:{device_id}" if torch.cuda.is_available() else "cpu")
+dataset_id = parameters["dataset"]
+seed = parameters["seed"]
 
-# ODL参数
-parser.add_argument("--scale", type=float, default=4.14)
-parser.add_argument("--odl_batch_size", type=int, default=64)
-parser.add_argument("--epochs", type=int, default=500)
-parser.add_argument("--lr", type=float, default=1e-3)
+hidden_type = parameters["hidden_type"]
+prompt_type = parameters["prompt"]
+random_sample = parameters["random_sample"]
+dropout = parameters["dropout"]
+scale = parameters["scale"]
+batch_size = parameters["odl_batch_size"]
+epochs = parameters["odl_epochs"]
+lr = parameters["odl_lr"]
 
-# 构建数据集
+BASE_PATH = parameters["base_path"]
+SAVE_PATH = f"{BASE_PATH}/CKPT/ODL_checkpoints/{prompt_type}_{hidden_type}_sample{random_sample}/{seed}"
+os.makedirs(SAVE_PATH, exist_ok=True)
+
+# ---- Dataset Classes ----
+class FuzedHiddenDataset(Dataset):
+    def __init__(self, first_hidden_path, last_hidden_path, scores_path):
+        self.first_hidden = np.load(first_hidden_path)  # (N, D1)
+        self.last_hidden = np.load(last_hidden_path)    # (N, D2)
+        self.scores = np.load(scores_path)              # (N,)
+
+        assert len(self.first_hidden) == len(self.last_hidden) == len(self.scores), \
+            f"Numbers do not match: first {len(self.first_hidden)}, last {len(self.last_hidden)}, scores {len(self.scores)}"
+
+        self.first_hidden = standarize(self.first_hidden)
+        self.last_hidden = standarize(self.last_hidden)
+
+    def __len__(self):
+        return len(self.scores)
+
+    def __getitem__(self, idx):
+        return (
+            torch.from_numpy(self.first_hidden[idx].astype(np.float32)),
+            torch.from_numpy(self.last_hidden[idx].astype(np.float32)),
+            torch.tensor(self.scores[idx], dtype=torch.long)
+        )
+
 class HiddenStateDataset(Dataset):
     def __init__(self, hidden_path, scores_path):
-        """
-        hidden_path: npy 文件路径, shape [N, D] 或 [N, T, D]
-        scores_path: npy 文件路径, shape [N, num_concepts]
-        """
         self.hidden_states = np.load(hidden_path, allow_pickle=True)
         self.scores = np.load(scores_path)
 
         assert len(self.hidden_states) == len(self.scores), \
-            f"数量不匹配: hidden {len(self.hidden_states)} vs scores {len(self.scores)}"
+            f"Numbers do not match: hidden {len(self.hidden_states)} vs scores {len(self.scores)}"
 
     def __len__(self):
         return len(self.scores)
@@ -56,135 +72,131 @@ class HiddenStateDataset(Dataset):
         x = self.hidden_states[idx]
         y = self.scores[idx]
 
-        # Normalize
-        if args.normalize == "standard":
-            mean, std = x.mean(), x.std() + 1e-6
-            x = (x - mean) / std
-        elif args.normalize == "l2":
-            norm = np.linalg.norm(x) + 1e-6
-            x = x / norm
-        elif args.normalize == "none":
-            pass
-        else:
-            raise ValueError(f"未知 normalize 策略: {args.normalize}")
+        x = standarize(x)
 
         return torch.tensor(x, dtype=torch.float32), torch.tensor(y, dtype=torch.long)
 
 
-# 训练函数
-def train(args, experiment_name):
-    DEVICE = torch.device(f"cuda:{args.device}" if torch.cuda.is_available() else "cpu")
-    # 基础路径
-    base_path = args.base_path
-    # 动态调整路径，自动对应各项参数（hidden_type, prompt, random_sample）
-    # base_path = "/mnt/data6t/ruiyu/jiabao/TuringTest/models/CB-LLMs/qwenCBLLM/Data"
-    train_data_path = f"{base_path}/hidden_states/{args.hidden_type}_{args.prompt}_sample{args.random_sample}/train_data.npy"
-    val_data_path = f"{base_path}/hidden_states/{args.hidden_type}_{args.prompt}_sample{args.random_sample}/validation_data.npy"
+# ---- Training Function ----
+def train():
+    hidden_root = f"{BASE_PATH}/Data/hidden_states/{prompt_type}_{hidden_type}_sample{random_sample}/{seed}"
+    score_root = f"{BASE_PATH}/Data/concept_scores/{seed}"
+    experiment_name = f"s{scale}_b{batch_size}_l{lr}_d{dropout}"
+
+
+    train_first_path = os.path.join(hidden_root, "train_first_mean.npy")
+    train_last_path  = os.path.join(hidden_root, "train_last_hidden.npy")
+    val_first_path   = os.path.join(hidden_root, "validation_first_mean.npy")
+    val_last_path    = os.path.join(hidden_root, "validation_last_hidden.npy")
     
-    train_scores_path = os.path.join(base_path, "concept_scores/train_concept_scores.npy")
-    val_scores_path = os.path.join(base_path, "concept_scores/val_concept_scores.npy")
+    train_scores_path = os.path.join(score_root, "train_concept_scores.npy")
+    val_scores_path   = os.path.join(score_root, "validation_concept_scores.npy")
     
-    train_dataset = HiddenStateDataset(
-        train_data_path,
-        train_scores_path,
-    )
-    val_dataset = HiddenStateDataset(
-        val_data_path,
-        val_scores_path,
-    )
+    if hidden_type == "fuzed_hidden":
+        train_dataset = FuzedHiddenDataset(train_first_path, train_last_path, train_scores_path)
+        val_dataset   = FuzedHiddenDataset(val_first_path, val_last_path, val_scores_path)
+    elif hidden_type == "first_hidden":
+        train_dataset = HiddenStateDataset(train_first_path, train_scores_path)
+        val_dataset   = HiddenStateDataset(val_first_path, val_scores_path)
+    elif hidden_type == "last_hidden":
+        train_dataset = HiddenStateDataset(train_last_path, train_scores_path)
+        val_dataset   = HiddenStateDataset(val_last_path, val_scores_path)
 
-    train_loader = DataLoader(train_dataset, batch_size=args.odl_batch_size, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=args.odl_batch_size, shuffle=False)
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+    val_loader   = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
+    # -------- Model --------
+    concept_set = CFG.concept_set[dataset_id]
+    
+    if hidden_type == "fuzed_hidden":
+        target_layer = FusedODL(len(concept_set), dropout, scale).to(DEVICE)
+    else:
+        target_layer = ODL(len(concept_set), dropout, scale).to(DEVICE)
 
-    # 模型
-    concept_set = CFG.concept_set[args.dataset]
-    target_layer = ODL(len(concept_set), args.dropout, args.scale).to(DEVICE)
-    original_scales = target_layer.scale.detach().cpu().numpy()
+    optimizer = torch.optim.Adam(target_layer.parameters(), lr=lr)
 
-    optimizer = torch.optim.Adam(target_layer.parameters(), lr=args.lr)
-
+    # -------- Training loop --------
     best_val_loss = float("inf")
-    for epoch in range(args.epochs):
-        # print(f"\nEpoch {epoch+1}/{args.epochs}")
+    best_train_loss = None
+    best_epoch = -1
 
+    for epoch in range(epochs):
         # ---- Training ----
         target_layer.train()
         train_losses = []
-        for xs, ys in train_loader:
-            xs, ys = xs.to(DEVICE), ys.to(DEVICE)
+        loop = tqdm(train_loader, desc=f"Epoch [{epoch+1}/{epochs}] Training", leave=False)
+        if hidden_type == "fuzed_hidden":
+            for x_acoustic, x_final, ys in loop:
+                x_acoustic, x_final, ys = x_acoustic.to(DEVICE), x_final.to(DEVICE), ys.to(DEVICE)
+                neg_log_likelihood, _, _ = target_layer(x_acoustic, x_final)
+                loss = torch.gather(neg_log_likelihood, 2, ys.unsqueeze(-1)).mean()
 
-            neg_log_likelihood, _, _ = target_layer(xs)   # xs: [B, D]
-            loss = torch.gather(neg_log_likelihood, 2, ys.unsqueeze(-1)).mean()
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+                train_losses.append(loss.item())
+                loop.set_postfix(loss=loss.item())
+        else:
+            for xs, ys in loop:
+                xs, ys = xs.to(DEVICE), ys.to(DEVICE)
+                neg_log_likelihood, _, _ = target_layer(xs)
+                loss = torch.gather(neg_log_likelihood, 2, ys.unsqueeze(-1)).mean()
 
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-
-            train_losses.append(loss.item())
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+                train_losses.append(loss.item())
+                loop.set_postfix(loss=loss.item())
 
         avg_train_loss = np.mean(train_losses)
-        # print(f"Train loss: {avg_train_loss:.4f}")
-        swanlab.log({"training_loss": avg_train_loss})
 
         # ---- Validation ----
         target_layer.eval()
         val_losses = []
-        val_link_mats = []
+        loop_val = tqdm(val_loader, desc=f"Epoch [{epoch+1}/{epochs}] Validation", leave=False)
         with torch.no_grad():
-            for xs, ys in val_loader:
-                xs, ys = xs.to(DEVICE), ys.to(DEVICE)
-                neg_log_likelihood, link_mat, z = target_layer(xs)
-                loss = torch.gather(neg_log_likelihood, 2, ys.unsqueeze(-1)).mean()
-                val_losses.append(loss.item())
-                
-                # print(link_mat)
+            if hidden_type == "fuzed_hidden":
+                for x_acoustic, x_final, ys in loop_val:
+                    x_acoustic, x_final, ys = x_acoustic.to(DEVICE), x_final.to(DEVICE), ys.to(DEVICE)
+                    neg_log_likelihood, _, _ = target_layer(x_acoustic, x_final)
+                    loss = torch.gather(neg_log_likelihood, 2, ys.unsqueeze(-1)).mean()
+                    val_losses.append(loss.item())
+                    loop_val.set_postfix(loss=loss.item())
+            else:
+                for xs, ys in loop_val:
+                    xs, ys = xs.to(DEVICE), ys.to(DEVICE)
+                    neg_log_likelihood, _, _ = target_layer(xs)
+                    loss = torch.gather(neg_log_likelihood, 2, ys.unsqueeze(-1)).mean()
+                    val_losses.append(loss.item())
+                    loop_val.set_postfix(loss=loss.item())
 
         avg_val_loss = np.mean(val_losses)
-        # print(f"Val loss: {avg_val_loss:.4f}")
-        swanlab.log({"val_loss": avg_val_loss})
-            
-        # scale = target_layer.scale.item()
-        # swanlab.log({"scale": scale})
 
-        # 保存最好模型
+        # ---- Save best ----
         if avg_val_loss < best_val_loss:
             best_val_loss = avg_val_loss
-            save_path = os.path.join(args.save_dir, experiment_name)
+            best_train_loss = avg_train_loss
+            best_epoch = epoch
+            save_path = os.path.join(SAVE_PATH, experiment_name)
             os.makedirs(save_path, exist_ok=True)
             ckpt_path = os.path.join(save_path, "best.pt")
             torch.save(target_layer.state_dict(), ckpt_path)
-            # print(f"Saved best model to {save_path}")
-        
-    # print(target_layer.state_dict())
-    scales = target_layer.scale.detach().cpu().numpy().tolist()
-    original_scales = original_scales.tolist()
-    line = swanlab.echarts.Line()
-    line.add_xaxis(["记忆一致性", "逻辑连贯性", "读音正确性", "多语言混杂", "语言不精确性", "填充词使用", "隐喻与语用用意", "节奏", "语调", "重读", "辅助性发声", "微生理杂音", "发音不稳定性", "口音", "谄媚", "书面化表达", "语义上的情感表达", "声学上的情感表达"])
-    line.add_yaxis("scale", scales)
-    line.add_yaxis("initial_scale", original_scales)
-    swanlab.log({"line": line})
 
-# =========================
-# Main
-# =========================
+        print(f"Epoch {epoch+1}/{epochs} | Train Loss: {avg_train_loss:.6f} | Val Loss: {avg_val_loss:.6f}")
+    
+    return {
+        "train_loss": float(best_train_loss),
+        "val_loss": float(best_val_loss),
+        "best_val_loss": float(best_val_loss),
+        "best_epoch": int(best_epoch)
+    }
+
+
 if __name__ == "__main__":
-    args = parser.parse_args()
-    experiment_name = f"{args.prompt}--{args.hidden_type}-{args.normalize}-{args.odl_batch_size}-{args.lr}-{args.scale}"
-    swanlab.init(
-        project="Qwen-CBLLM",
-        workspace="Centauri",
-        experiment_name=experiment_name,
-        config={
-            "learning_rate": args.lr,
-            "batch_size": args.odl_batch_size,
-            "epochs": args.epochs,
-            "dataset": args.dataset,
-            "backbone": "qwen2_5omni",
-            "prompt": args.prompt,
-            "pooling": args.hidden_type,
-            "scale": args.scale
-        }
-    )
-    os.makedirs(args.save_dir, exist_ok=True)
-    # os.makedirs(args.save_dir, exist_ok=True)
-    train(args, experiment_name)
+    os.makedirs(SAVE_PATH, exist_ok=True)
+    results = train()
+
+    print("\n====== Training Summary ======")
+    print(f"Best Epoch: {results['best_epoch']}")
+    print(f"Train Loss at Best: {results['train_loss']:.6f}")
+    print(f"Validation Loss at Best: {results['val_loss']:.6f}")
+    print("================================\n")
