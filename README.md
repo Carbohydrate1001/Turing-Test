@@ -4,7 +4,7 @@ This document provides a complete overview of the **STuring** — an end-to-end 
 
 ---
 
-We have released our full dataset, click **[here](https://pixeldrain.com/l/bApoHcAR)** for access.
+We have released our full dataset, click **[here](https://pixeldrain.com/u/ya2SxvyQ)** for access.
 
 ## 📚 Content Overview
 
@@ -138,7 +138,7 @@ Ensure the model folder structure is as follows:
 
 ### 2.3 Data Preparation
 
-Before running the pipeline, manually organize the dataset:
+Before running the pipeline, manually organize **.wav** files into following directory:
 
 ```
 /STuring/Data/audio/train/...
