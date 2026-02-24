@@ -4,7 +4,7 @@ This document provides a complete overview of the **STuring** — an end-to-end 
 
 ---
 
-We have released our full dataset, click **[here](https://pixeldrain.com/u/ya2SxvyQ)** for access.
+We have released our full dataset, click **[here](https://drive.google.com/file/d/1sGpgUK6Uh7OINtUftUZ1F30Dbf9SD0JT/view?usp=drive_link)** for access.
 
 ## 📚 Content Overview
 
